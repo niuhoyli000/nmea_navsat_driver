@@ -20,10 +20,12 @@
     <exec_depend>geometry_msgs</exec_depend>
     <exec_depend>nmea_msgs</exec_depend>
     <exec_depend>rclpy</exec_depend>
+    <exec_depend>rtcm_msgs</exec_depend>
     <exec_depend>sensor_msgs</exec_depend>
     <exec_depend>python3-numpy</exec_depend>
     <exec_depend>python3-serial</exec_depend>
-    <exec_depend>tf_transformations</exec_depend>
+    
+    <depend>tf_transformations</depend>
 
     <test_depend>python3-pytest</test_depend>
 

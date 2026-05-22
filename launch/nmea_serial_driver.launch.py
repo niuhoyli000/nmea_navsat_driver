@@ -30,8 +30,19 @@ def generate_launch_description():
         executable='nmea_serial_driver',
         output='screen',
         parameters=[config_file])
-
-    return LaunchDescription([driver_node])
+# 3. 静态TF：base_link → gps_link（GPS安装位置）
+    gps_tf_node = actions.Node(
+        package='tf2_ros',
+        executable='static_transform_publisher',
+        name='gps_static_tf_pub',
+        arguments=[
+            '0.5', '0.0', '0.8',  # x/y/z偏移
+            '0.0', '0.0', '0.0',
+            'base_link',
+            'gps_link'
+        ]
+    )
+    return LaunchDescription([driver_node, gps_tf_node])
 
 
 def main(argv):

@@ -99,6 +99,29 @@ def convert_time(nmea_utc):
     unix_secs = calendar.timegm(utc_time.timetuple())
     return (unix_secs, nanosecs)
 
+def convert_time_ksxt(nmea_utc):
+    # If one of the time fields is empty, return NaN seconds
+    if not nmea_utc[0:2] or not nmea_utc[2:4] or not nmea_utc[4:6]:
+        return (float('NaN'), float('NaN'))
+
+    # Get current time in UTC for date information
+    utc_time = datetime.datetime.utcnow()
+    hours = int(nmea_utc[8:10])
+    minutes = int(nmea_utc[10:12])
+    seconds = int(nmea_utc[12:14])
+    nanosecs = 0
+    # If the seconds includes a decimal portion, convert it to nanoseconds
+    if len(nmea_utc) > 15:
+        nanosecs = int(nmea_utc[15:]) * pow(10, 9 - len(nmea_utc[15:]))
+
+    # Resolve the ambiguity of day
+    day_offset = int((utc_time.hour - hours)/12.0)
+    utc_time += datetime.timedelta(day_offset)
+    utc_time = utc_time.replace(hour=hours, minute=minutes, second=seconds)
+
+    unix_secs = calendar.timegm(utc_time.timetuple())
+    return (unix_secs, nanosecs)
+
 
 def convert_time_rmc(date_str, time_str):
     """Convert a NMEA RMC date string and time string to UNIX epoch time.
@@ -202,14 +225,42 @@ parse_maps = {
     ]
 }
 
+parse_KSXT = [
+    ("longitude", convert_longitude, 2),
+    ("latitude", convert_latitude, 3),
+    ("altitude", safe_float, 4),
+    ("heading", safe_float, 5),     # 方位角
+    ("pitch", safe_float, 6),       # 俯仰角
+    ("track", safe_float, 7),       # 速度角
+    ("speed", safe_float, 8),       # 速度 km/h
+    ("roll", safe_float, 9),        # 横滚 
+    ("pos_qual", int, 10),          # 定位质量 0-无效 1-单点 2-浮点 3-固定
+    ("heading_qual", int, 11),      # 定向质量 0-无效 1-单点 2-浮点 3-固定
+    ("num_hson", safe_int, 12),     # 从卫星数
+    ("num_mson", safe_int, 13),     # 主卫星数
+    ("east", safe_int, 14),         # 东向位置
+    ("north", safe_int, 15),        # 北向位置
+    ("up", safe_int, 16),           # 天向位置
+    ("east_speed", safe_int, 17),   # 东向速度
+    ("north_speed", safe_int, 18),  # 北向速度
+    ("up_speed", safe_int, 19),     # 天向速度
+
+    ("utc_time", convert_time_ksxt, 1),
+]
+
+def parse_sentence(nmea_sentence):
+    if re.match(r'(\$GP|\$GN|\$GL|\$IN).*\*[0-9A-Fa-f]{2}$', nmea_sentence):
+        logger.debug("Regex didn't match, sentence not valid NMEA? Sentence was: %s"
+                     % repr(nmea_sentence))
+        return  parse_nmea_sentence(nmea_sentence)
+    elif re.match(r'\$KSXT', nmea_sentence):
+        return parse_ksxt_sentence(nmea_sentence)
+    else:
+        logger.info('进入ksxt %s' %nmea_sentence)
+        return False
 
 def parse_nmea_sentence(nmea_sentence):
     # Check for a valid nmea sentence
-
-    if not re.match(r'(^\$GP|^\$GN|^\$GL|^\$IN).*\*[0-9A-Fa-f]{2}$', nmea_sentence):
-        logger.debug("Regex didn't match, sentence not valid NMEA? Sentence was: %s"
-                     % repr(nmea_sentence))
-        return False
     fields = [field.strip(',') for field in nmea_sentence.split(',')]
 
     # Ignore the $ and talker ID portions (e.g. GP)
@@ -228,5 +279,16 @@ def parse_nmea_sentence(nmea_sentence):
 
     if sentence_type == "RMC":
         parsed_sentence["utc_time"] = convert_time_rmc(fields[9], fields[1])
+
+    return {sentence_type: parsed_sentence}
+
+def parse_ksxt_sentence(nmea_sentence):    
+    fields = [field.strip(',') for field in nmea_sentence.split(',')]
+    sentence_type = fields[0][1:]
+    logger.debug('ksxt sentence type: %s' % sentence_type)
+    parsed_sentence = {}
+
+    for entry in parse_KSXT:
+        parsed_sentence[entry[0]] = entry[1](fields[entry[2]])
 
     return {sentence_type: parsed_sentence}

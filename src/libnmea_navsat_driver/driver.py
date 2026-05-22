@@ -40,6 +40,8 @@ from geometry_msgs.msg import TwistStamped, QuaternionStamped
 from tf_transformations import quaternion_from_euler
 from libnmea_navsat_driver.checksum_utils import check_nmea_checksum
 from libnmea_navsat_driver import parser
+from sensor_msgs.msg import Imu
+from nmea_msgs.msg import Sentence
 
 
 class Ros2NMEADriver(Node):
@@ -48,10 +50,14 @@ class Ros2NMEADriver(Node):
 
         self.fix_pub = self.create_publisher(NavSatFix, 'fix', 10)
         self.vel_pub = self.create_publisher(TwistStamped, 'vel', 10)
+        self.imu_pub = self.create_publisher(Imu, 'gps/imu', 10)
         self.heading_pub = self.create_publisher(QuaternionStamped, 'heading', 10)
+
+        self.gga_ori_msg = self.create_publisher(Sentence, 'gga_ori', 10)
 
         self.time_ref_source = self.declare_parameter('time_ref_source', 'gps').value
         self.use_RMC = self.declare_parameter('useRMC', False).value
+        self.use_KSXT = self.declare_parameter('useKSXT', False).value
         self.use_GNSS_time = self.declare_parameter('use_GNSS_time', False).value
         self.valid_fix = False
 
@@ -59,7 +65,7 @@ class Ros2NMEADriver(Node):
             self.time_ref_pub = self.create_publisher(TimeReference, 'time_reference', 10)
 
         # epe = estimated position error
-        self.default_epe_quality0 = self.declare_parameter('epe_quality0', 1000000).value
+        self.default_epe_quality0 = self.declare_parameter('epe_quality0', 1000000.0).value
         self.default_epe_quality1 = self.declare_parameter('epe_quality1', 4.0).value
         self.default_epe_quality2 = self.declare_parameter('epe_quality2', 0.1).value
         self.default_epe_quality4 = self.declare_parameter('epe_quality4', 0.02).value
@@ -119,18 +125,55 @@ class Ros2NMEADriver(Node):
                 NavSatFix.COVARIANCE_TYPE_APPROXIMATED
             ]
         }
+        self.ksxt_qualities = {
+            # Unknown
+            -1: [
+                self.default_epe_quality0,
+                NavSatStatus.STATUS_NO_FIX,
+                NavSatFix.COVARIANCE_TYPE_UNKNOWN
+            ],
+            # SPS
+            1: [
+                self.default_epe_quality1,
+                NavSatStatus.STATUS_FIX,
+                NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+            ],
+            # RTK Float
+            2: [
+                self.default_epe_quality5,
+                NavSatStatus.STATUS_GBAS_FIX,
+                NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+            ],
+            # RTK Fix
+            3: [
+                self.default_epe_quality4,
+                NavSatStatus.STATUS_GBAS_FIX,
+                NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+            ],
+        
+        }
 
     # Returns True if we successfully did something with the passed in
     # nmea_string
     def add_sentence(self, nmea_string, frame_id, timestamp=None):
+        # self.get_logger().info("==========================%s" % nmea_string)
+
+        # 判断是否以 $ 开头
+        if '$' in nmea_string:
+            while nmea_string.find('$') > 0:
+                nmea_string = nmea_string[nmea_string.find('$'):]
+        else:
+            return 
+
         if not check_nmea_checksum(nmea_string):
-            self.get_logger().warn("Received a sentence with an invalid checksum. " +
+            self.get_logger().warn("收到一个未校验成功的数据. " +
                                    "Sentence was: %s" % nmea_string)
             return False
 
-        parsed_sentence = parser.parse_nmea_sentence(nmea_string)
+        parsed_sentence = parser.parse_sentence(nmea_string)
+
         if not parsed_sentence:
-            self.get_logger().debug("Failed to parse NMEA sentence. Sentence was: %s" % nmea_string)
+            self.get_logger().warn("错误的转换成 NMEA | KSXT 数据. Sentence was: %s" % nmea_string)
             return False
 
         if timestamp:
@@ -141,6 +184,7 @@ class Ros2NMEADriver(Node):
         current_fix = NavSatFix()
         current_fix.header.stamp = current_time
         current_fix.header.frame_id = frame_id
+
         if not self.use_GNSS_time:
             current_time_ref = TimeReference()
             current_time_ref.header.stamp = current_time
@@ -149,85 +193,36 @@ class Ros2NMEADriver(Node):
                 current_time_ref.source = self.time_ref_source
             else:
                 current_time_ref.source = frame_id
+    
+        if 'GGA' in parsed_sentence:
+            # 发布原始NMEA字符串，供其他节点订阅
+            sentence_msg = Sentence()
+            sentence_msg.header.stamp = current_time
+            sentence_msg.header.frame_id = frame_id
+            sentence_msg.sentence = nmea_string
+            self.gga_ori_msg.publish(sentence_msg)
 
-        if not self.use_RMC and 'GGA' in parsed_sentence:
-            current_fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_APPROXIMATED
+            # 如果不使用RMC、KSXT消息则解析GGA数据并发布NavSatFix消息
+            if not self.use_RMC and not self.use_KSXT:
+                current_fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_APPROXIMATED
 
-            data = parsed_sentence['GGA']
-            if self.use_GNSS_time:
-                current_fix.header.stamp = rclpy.time.Time(seconds=data['utc_time'][0], nanoseconds=data['utc_time'][1]).to_msg()
+                data = parsed_sentence['GGA']
+                if self.use_GNSS_time:
+                    current_fix.header.stamp = rclpy.time.Time(seconds=data['utc_time'][0], nanoseconds=data['utc_time'][1]).to_msg()
 
-            fix_type = data['fix_type']
-            if not (fix_type in self.gps_qualities):
-                fix_type = -1
-            gps_qual = self.gps_qualities[fix_type]
-            default_epe = gps_qual[0]
-            current_fix.status.status = gps_qual[1]
-            current_fix.position_covariance_type = gps_qual[2]
-            if current_fix.status.status > 0:
-                self.valid_fix = True
-            else:
-                self.valid_fix = False
-
-            current_fix.status.service = NavSatStatus.SERVICE_GPS
-            latitude = data['latitude']
-            if data['latitude_direction'] == 'S':
-                latitude = -latitude
-            current_fix.latitude = latitude
-
-            longitude = data['longitude']
-            if data['longitude_direction'] == 'W':
-                longitude = -longitude
-            current_fix.longitude = longitude
-
-            # Altitude is above ellipsoid, so adjust for mean-sea-level
-            altitude = data['altitude'] + data['mean_sea_level']
-            current_fix.altitude = altitude
-
-            # use default epe std_dev unless we've received a GST sentence with epes
-            if not self.using_receiver_epe or math.isnan(self.lon_std_dev):
-                self.lon_std_dev = default_epe
-            if not self.using_receiver_epe or math.isnan(self.lat_std_dev):
-                self.lat_std_dev = default_epe
-            if not self.using_receiver_epe or math.isnan(self.alt_std_dev):
-                self.alt_std_dev = default_epe * 2
-
-            hdop = data['hdop']
-            current_fix.position_covariance[0] = (hdop * self.lon_std_dev) ** 2
-            current_fix.position_covariance[4] = (hdop * self.lat_std_dev) ** 2
-            current_fix.position_covariance[8] = (2 * hdop * self.alt_std_dev) ** 2  # FIXME
-
-            self.fix_pub.publish(current_fix)
-
-            if not (math.isnan(data['utc_time'][0]) or self.use_GNSS_time):
-                current_time_ref.time_ref = rclpy.time.Time(seconds=data['utc_time'][0], nanoseconds=data['utc_time'][1]).to_msg()
-                self.last_valid_fix_time = current_time_ref
-                self.time_ref_pub.publish(current_time_ref)
-
-        elif not self.use_RMC and 'VTG' in parsed_sentence:
-            data = parsed_sentence['VTG']
-
-            # Only report VTG data when you've received a valid GGA fix as well.
-            if self.valid_fix:
-                current_vel = TwistStamped()
-                current_vel.header.stamp = current_time
-                current_vel.header.frame_id = frame_id
-                current_vel.twist.linear.x = data['speed'] * math.sin(data['true_course'])
-                current_vel.twist.linear.y = data['speed'] * math.cos(data['true_course'])
-                self.vel_pub.publish(current_vel)
-
-        elif 'RMC' in parsed_sentence:
-            data = parsed_sentence['RMC']
-
-            # Only publish a fix from RMC if the use_RMC flag is set.
-            if self.use_RMC:
-                if data['fix_valid']:
-                    current_fix.status.status = NavSatStatus.STATUS_FIX
+                fix_type = data['fix_type']
+                if not (fix_type in self.gps_qualities):
+                    fix_type = -1
+                gps_qual = self.gps_qualities[fix_type]
+                default_epe = gps_qual[0]
+                current_fix.status.status = gps_qual[1]
+                current_fix.position_covariance_type = gps_qual[2]
+                if current_fix.status.status > 0:
+                    self.valid_fix = True
                 else:
-                    current_fix.status.status = NavSatStatus.STATUS_NO_FIX
+                    self.valid_fix = False
 
                 current_fix.status.service = NavSatStatus.SERVICE_GPS
-
                 latitude = data['latitude']
                 if data['latitude_direction'] == 'S':
                     latitude = -latitude
@@ -238,44 +233,117 @@ class Ros2NMEADriver(Node):
                     longitude = -longitude
                 current_fix.longitude = longitude
 
-                current_fix.altitude = float('NaN')
-                current_fix.position_covariance_type = \
-                    NavSatFix.COVARIANCE_TYPE_UNKNOWN
+                # Altitude is above ellipsoid, so adjust for mean-sea-level
+                altitude = data['altitude'] + data['mean_sea_level']
+                current_fix.altitude = altitude
+
+                # use default epe std_dev unless we've received a GST sentence with epes
+                if not self.using_receiver_epe or math.isnan(self.lon_std_dev):
+                    self.lon_std_dev = default_epe
+                if not self.using_receiver_epe or math.isnan(self.lat_std_dev):
+                    self.lat_std_dev = default_epe
+                if not self.using_receiver_epe or math.isnan(self.alt_std_dev):
+                    self.alt_std_dev = default_epe * 2
+
+                hdop = data['hdop']
+                current_fix.position_covariance[0] = (hdop * self.lon_std_dev) ** 2
+                current_fix.position_covariance[4] = (hdop * self.lat_std_dev) ** 2
+                current_fix.position_covariance[8] = (2 * hdop * self.alt_std_dev) ** 2  # FIXME
 
                 self.fix_pub.publish(current_fix)
 
                 if not (math.isnan(data['utc_time'][0]) or self.use_GNSS_time):
                     current_time_ref.time_ref = rclpy.time.Time(seconds=data['utc_time'][0], nanoseconds=data['utc_time'][1]).to_msg()
+                    self.last_valid_fix_time = current_time_ref
                     self.time_ref_pub.publish(current_time_ref)
+        elif self.use_KSXT and 'KSXT' in parsed_sentence:
+            # 增加ksxt解析
+            self.get_logger().info('receive ksxt info')
+            current_fix.position_covariance_type = NavSatFix.COVARIANCE_TYPE_APPROXIMATED
 
-            # Publish velocity from RMC regardless, since GGA doesn't provide it.
-            if data['fix_valid']:
-                current_vel = TwistStamped()
-                current_vel.header.stamp = current_time
-                current_vel.header.frame_id = frame_id
-                current_vel.twist.linear.x = data['speed'] * math.sin(data['true_course'])
-                current_vel.twist.linear.y = data['speed'] * math.cos(data['true_course'])
-                self.vel_pub.publish(current_vel)
-        elif 'GST' in parsed_sentence:
-            data = parsed_sentence['GST']
+            data = parsed_sentence['KSXT']
+            if self.use_GNSS_time:
+                current_fix.header.stamp = rclpy.time.Time(seconds=data['utc_time'][0], nanoseconds=data['utc_time'][1]).to_msg()
 
-            # Use receiver-provided error estimate if available
-            self.using_receiver_epe = True
-            self.lon_std_dev = data['lon_std_dev']
-            self.lat_std_dev = data['lat_std_dev']
-            self.alt_std_dev = data['alt_std_dev']
-        elif 'HDT' in parsed_sentence:
-            data = parsed_sentence['HDT']
-            if data['heading']:
-                current_heading = QuaternionStamped()
-                current_heading.header.stamp = current_time
-                current_heading.header.frame_id = frame_id
-                q = quaternion_from_euler(0, 0, math.radians(data['heading']))
-                current_heading.quaternion.x = q[0]
-                current_heading.quaternion.y = q[1]
-                current_heading.quaternion.z = q[2]
-                current_heading.quaternion.w = q[3]
-                self.heading_pub.publish(current_heading)
+            fix_type = data['pos_qual']
+            if not (fix_type in self.ksxt_qualities):
+                fix_type = -1
+            gps_qual = self.ksxt_qualities[fix_type]
+            default_epe = gps_qual[0]
+            current_fix.status.status = gps_qual[1]
+            current_fix.position_covariance_type = gps_qual[2]
+            if current_fix.status.status > 0:
+                self.valid_fix = True
+            else:
+                self.valid_fix = False
+
+            current_fix.status.service = NavSatStatus.SERVICE_GPS
+
+            latitude = data['latitude']
+            current_fix.latitude = latitude
+
+            longitude = data['longitude']
+            current_fix.longitude = longitude
+
+            # Altitude is above ellipsoid, so adjust for mean-sea-level
+            altitude = data['altitude']
+            current_fix.altitude = altitude
+
+            current_fix.position_covariance[0] = default_epe ** 2
+            current_fix.position_covariance[4] = default_epe ** 2
+            current_fix.position_covariance[8] = default_epe ** 2  # FIXME
+            self.get_logger().warn('ksxt fix type: %s, lat: %s, lon: %s, alt: %s' % (fix_type, latitude, longitude, altitude))
+            self.fix_pub.publish(current_fix)
+
+            if not (math.isnan(data['utc_time'][0]) or self.use_GNSS_time):
+                current_time_ref.time_ref = rclpy.time.Time(seconds=data['utc_time'][0], nanoseconds=data['utc_time'][1]).to_msg()
+                self.last_valid_fix_time = current_time_ref
+                self.time_ref_pub.publish(current_time_ref)
+
+            
+            """
+            # 生成imu数据 
+            {'longitude': 117.00214018, 'latitude': 36.0113455195, 'altitude': 121.27, 'heading': 330.99, 'pitch': -14.57, 'track': 67.09, 
+            'speed': 0.054, 'roll': nan, 'pos_qual': 1, 'heading_qual': 3, 'num_hson': 20, 'num_mson': 16, 
+            'east': 0, 'north': 0, 'up': 0, 'east_speed': 0, 'north_speed': 0, 'up_speed': 0, 'utc_time': (1773643642, 500000000)}
+            """
+            self.get_logger().info('ksxt imu data: %s' % data)
+            raw_imu_msg = Imu()
+            raw_imu_msg.header.stamp = current_time
+            raw_imu_msg.header.frame_id = frame_id
+
+            # 步骤1：将欧拉角（°）转弧度
+            roll_rad = math.radians(data['roll']) if not math.isnan(data['roll']) else 0.0
+            pitch_rad = math.radians(data['pitch']) if not math.isnan(data['pitch']) else 0.0
+            yaw_rad = math.radians(data['heading']) if not math.isnan(data['heading']) else 0.0
+
+            # 步骤2：通过转换函数生成四元数
+            quat = quaternion_from_euler(
+                            roll_rad, pitch_rad, yaw_rad)
+            # 步骤3：赋值给IMU消息
+            raw_imu_msg.orientation.w = quat[0]
+            raw_imu_msg.orientation.x = quat[1]
+            raw_imu_msg.orientation.y = quat[2]
+            raw_imu_msg.orientation.z = quat[3]
+
+            # 补充：添加协方差（RViz可视化需要，避免数据异常）
+            fix_type = data['heading_qual']
+            if not (fix_type in self.ksxt_qualities):
+                fix_type = -1
+            gps_qual = self.ksxt_qualities[fix_type]
+            default_epe = gps_qual[0]
+            raw_imu_msg.orientation_covariance = [default_epe ** 2, 0.0, 0.0,
+                                                    0.0, default_epe ** 2, 0.0,
+                                                    0.0, 0.0, default_epe ** 2]
+            
+            raw_imu_msg.angular_velocity_covariance = [0.0, 0.0, 0.0,
+                                                        0.0, 0.0, 0.0,
+                                                        0.0, 0.0, 0.0]
+            raw_imu_msg.linear_acceleration_covariance = [0.0, 0.0, 0.0,
+                                                            0.0, 0.0, 0.0,
+                                                            0.0, 0.0, 0.0]
+            self.imu_pub.publish(raw_imu_msg)
+
         else:
             return False
         return True
@@ -287,3 +355,14 @@ class Ros2NMEADriver(Node):
         if len(prefix):
             return '%s/%s' % (prefix, frame_id)
         return frame_id
+
+    def nmea_sentence_callback(nmea_sentence, driver):
+        try:
+            driver.add_sentence(nmea_sentence.sentence, frame_id=nmea_sentence.header.frame_id,
+                                timestamp=nmea_sentence.header.stamp)
+        except ValueError as e:
+            rclpy.get_logger().warn(
+                "Value error, likely due to missing fields in the NMEA message. Error was: %s. "
+                "Please report this issue at github.com/ros-drivers/nmea_navsat_driver, including a bag file with "
+                "the NMEA sentences that caused it." % e)
+            

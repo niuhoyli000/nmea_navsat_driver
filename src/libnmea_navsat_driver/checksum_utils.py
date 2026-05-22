@@ -30,9 +30,12 @@
 # ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+import rclpy
+logger = rclpy.logging.get_logger('nmea_navsat_driver')
 
 # Check the NMEA sentence checksum. Return True if passes and False if failed
 def check_nmea_checksum(nmea_sentence):
+
     split_sentence = nmea_sentence.split('*')
     if len(split_sentence) != 2:
         # No checksum bytes were found... improperly formatted/incomplete NMEA data?
@@ -45,4 +48,6 @@ def check_nmea_checksum(nmea_sentence):
     for c in data_to_checksum:
         checksum ^= ord(c)
 
+    if ("%02X" % checksum) != transmitted_checksum.upper():
+        logger.warning("NMEA sentence checksum failed. Calculated %02X but received %s. Sentence was: %s" % (checksum, transmitted_checksum, nmea_sentence.strip()))
     return ("%02X" % checksum) == transmitted_checksum.upper()
